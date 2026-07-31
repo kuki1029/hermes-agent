@@ -62,6 +62,31 @@ class TestVoiceMixerCore:
         assert any(p > 0 for p in peaks[10:])
         assert max(peaks) < int(32767 * 0.5)
 
+    def test_streaming_speech_waits_for_a_complete_frame(self):
+        mx = vm.VoiceMixer()
+        stream = mx.create_speech_stream(gain=1.0)
+        speech = (np.ones(vm.FRAME_SIZE // 2, dtype=np.int16) * 1000).tobytes()
+
+        mx.write_speech_stream(stream, speech[: vm.FRAME_SIZE // 2])
+        assert mx.read() == vm.SILENCE_FRAME
+
+        mx.write_speech_stream(stream, speech[vm.FRAME_SIZE // 2 :])
+        mx.finish_speech_stream(stream)
+        assert mx.read() != vm.SILENCE_FRAME
+        assert mx.read() == vm.SILENCE_FRAME
+        assert stream.finished is True
+
+    def test_aborting_streaming_speech_releases_the_mixer(self):
+        mx = vm.VoiceMixer()
+        stream = mx.create_speech_stream()
+        mx.write_speech_stream(stream, b"\x01\x00" * (vm.FRAME_SIZE // 2))
+
+        mx.abort_speech_stream(stream)
+
+        assert stream.finished is True
+        assert mx.speech_active is False
+        assert mx.read() == vm.SILENCE_FRAME
+
 
 # =====================================================================
 # Adapter integration
@@ -161,5 +186,4 @@ class TestPlayAckInVoice:
         adapter = _make_adapter({"ack_enabled": False})
         adapter._voice_mixers[111] = MagicMock()
         assert await adapter.play_ack_in_voice(111) is False
-
 
