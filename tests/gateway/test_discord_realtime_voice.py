@@ -2,7 +2,7 @@
 
 import base64
 import json
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -91,10 +91,56 @@ def test_audio_delta_streams_converted_pcm():
 def test_speech_start_interrupts_current_playback():
     on_interrupt = MagicMock()
     session = _session(on_interrupt=on_interrupt)
+    websocket = MagicMock()
+    session._ws = websocket
+    session._handle_event(
+        {"type": "response.created", "response": {"id": "response-1"}}
+    )
 
     session._handle_event({"type": "input_audio_buffer.speech_started"})
 
     on_interrupt.assert_called_once_with()
+    assert json.loads(websocket.send.call_args.args[0]) == {
+        "type": "response.cancel",
+        "response_id": "response-1",
+    }
+
+
+def test_late_audio_is_dropped_after_interruption_until_next_response():
+    on_audio = MagicMock()
+    session = _session(on_audio=on_audio)
+    session._ws = MagicMock()
+    encoded = base64.b64encode(np.arange(480, dtype=np.int16).tobytes()).decode(
+        "ascii"
+    )
+    audio_event = {"type": "response.output_audio.delta", "delta": encoded}
+
+    session._handle_event(
+        {"type": "response.created", "response": {"id": "response-1"}}
+    )
+    session._handle_event(audio_event)
+    session._handle_event({"type": "input_audio_buffer.speech_started"})
+    session._handle_event(audio_event)
+    assert on_audio.call_count == 1
+
+    session._handle_event(
+        {"type": "response.created", "response": {"id": "response-2"}}
+    )
+    session._handle_event(audio_event)
+    assert on_audio.call_count == 2
+
+
+def test_cancel_race_error_does_not_close_realtime_session():
+    session = _session()
+    session._ws = MagicMock()
+    session._drop_response_audio = True
+
+    session._handle_event(
+        {
+            "type": "error",
+            "error": {"message": "Cancellation failed: no active response found"},
+        }
+    )
 
 
 def test_response_done_finishes_stream():
@@ -129,3 +175,27 @@ def test_hermes_tool_result_is_returned_to_realtime():
         },
         {"type": "response.create"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_realtime_hermes_tool_marks_turn_as_text_silent():
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    adapter = MagicMock()
+    adapter._voice_text_channels = {762112677236703322: 1531921152090570883}
+    adapter._voice_sources = {}
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {Platform.DISCORD: adapter}
+    runner._is_user_authorized = MagicMock(return_value=True)
+    runner._handle_message = AsyncMock(return_value="Hermes result")
+
+    result = await runner._handle_realtime_voice_tool(
+        762112677236703322,
+        290210024666562561,
+        "What do you remember?",
+    )
+
+    event = runner._handle_message.await_args.args[0]
+    assert result == "Hermes result"
+    assert event.raw_message.realtime_voice_tool is True

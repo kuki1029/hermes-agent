@@ -84,6 +84,8 @@ class DiscordRealtimeVoiceSession:
         self._receiver: Optional[threading.Thread] = None
         self._last_user_id = 0
         self._tool_calls: set[str] = set()
+        self._active_response_id = ""
+        self._drop_response_audio = False
 
     @property
     def active(self) -> bool:
@@ -239,7 +241,14 @@ class DiscordRealtimeVoiceSession:
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
+        if event_type == "response.created":
+            response = event.get("response") or {}
+            self._active_response_id = str(response.get("id") or "")
+            self._drop_response_audio = False
+            return
         if event_type in {"response.output_audio.delta", "response.audio.delta"}:
+            if self._drop_response_audio:
+                return
             encoded = event.get("delta") or ""
             if encoded:
                 pcm = realtime_pcm_to_discord(base64.b64decode(encoded))
@@ -247,15 +256,26 @@ class DiscordRealtimeVoiceSession:
                     self._on_audio(pcm)
             return
         if event_type == "input_audio_buffer.speech_started":
+            self._drop_response_audio = True
             self._on_interrupt()
+            if self._active_response_id:
+                self._send_json(
+                    {
+                        "type": "response.cancel",
+                        "response_id": self._active_response_id,
+                    }
+                )
             return
         if event_type in {"response.done", "response.completed", "response.cancelled"}:
+            self._active_response_id = ""
             self._on_response_done()
             return
         if event_type == "response.output_item.done":
             self._maybe_run_tool(event.get("item") or {})
             return
         if event_type == "error":
+            if self._is_cancel_race_error(event):
+                return
             raise RuntimeError(self._error_text(event))
 
     def _maybe_run_tool(self, item: dict[str, Any]) -> None:
@@ -317,6 +337,15 @@ class DiscordRealtimeVoiceSession:
         if isinstance(error, dict):
             return str(error.get("message") or error.get("code") or error)
         return str(error)
+
+    def _is_cancel_race_error(self, event: dict[str, Any]) -> bool:
+        if not self._drop_response_audio:
+            return False
+        message = self._error_text(event).lower()
+        return "cancel" in message and any(
+            phrase in message
+            for phrase in ("no active response", "not active", "not found")
+        )
 
     def _fail(self, exc: Exception) -> None:
         message = str(exc)
