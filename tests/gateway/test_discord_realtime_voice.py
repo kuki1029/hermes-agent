@@ -173,7 +173,17 @@ def test_hermes_tool_result_is_returned_to_realtime():
                 "output": "Found it in memory.",
             },
         },
-        {"type": "response.create"},
+        {
+            "type": "response.create",
+            "response": {
+                "instructions": (
+                    "Speak the Hermes tool result to the user now. Preserve "
+                    "the requested names and details, and speak naturally."
+                ),
+                "tools": [],
+                "output_modalities": ["audio"],
+            },
+        },
     ]
 
 

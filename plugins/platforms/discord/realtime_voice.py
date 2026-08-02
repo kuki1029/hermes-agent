@@ -313,7 +313,19 @@ class DiscordRealtimeVoiceSession:
                     },
                 }
             )
-            self._send_json({"type": "response.create"})
+            self._send_json(
+                {
+                    "type": "response.create",
+                    "response": {
+                        "instructions": (
+                            "Speak the Hermes tool result to the user now. Preserve "
+                            "the requested names and details, and speak naturally."
+                        ),
+                        "tools": [],
+                        "output_modalities": ["audio"],
+                    },
+                }
+            )
         except Exception as exc:
             self._fail(exc)
 
