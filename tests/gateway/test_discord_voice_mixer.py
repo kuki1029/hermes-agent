@@ -7,6 +7,7 @@ integration (install on join, play routing, ack) is tested with the standard
 ``object.__new__(DiscordAdapter)`` helper used elsewhere in the voice suite.
 """
 
+import asyncio
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -62,6 +63,39 @@ class TestVoiceMixerCore:
         assert any(p > 0 for p in peaks[10:])
         assert max(peaks) < int(32767 * 0.5)
 
+    def test_streaming_speech_activates_on_first_chunk_and_drains(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.create_speech_stream()
+
+        assert mixer.speech_active is False
+        mixer.write_speech_stream(stream, b"\x01\x00" * (vm.FRAME_SIZE // 2))
+        assert mixer.speech_active is True
+        assert mixer.read() != vm.SILENCE_FRAME
+
+        mixer.finish_speech_stream(stream)
+        mixer.read()
+        assert stream.finished is True
+        assert mixer.speech_active is False
+
+    def test_streaming_speech_waits_for_a_complete_frame(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.create_speech_stream()
+
+        mixer.write_speech_stream(stream, b"\x01\x00")
+        assert mixer.read() == vm.SILENCE_FRAME
+        mixer.write_speech_stream(stream, b"\x01\x00" * ((vm.FRAME_SIZE // 2) - 1))
+        assert mixer.read() != vm.SILENCE_FRAME
+
+    def test_abort_streaming_speech_releases_mixer(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.create_speech_stream()
+        mixer.write_speech_stream(stream, b"\x01\x00" * (vm.FRAME_SIZE // 2))
+
+        mixer.abort_speech_stream(stream)
+
+        assert stream.finished is True
+        assert mixer.speech_active is False
+
 
 # =====================================================================
 # Adapter integration
@@ -90,6 +124,7 @@ def _make_adapter(fx_cfg=None):
         "ambient_gain": 0.18, "duck_gain": 0.06, "speech_gain": 1.0,
         "ack_enabled": True, "ack_phrases": ["One moment."],
     }
+    adapter._playback_timeout_seconds = 1
     return adapter
 
 
@@ -139,6 +174,51 @@ class TestPlayInVoiceChannelMixerPath:
         vc.play.assert_not_called()
 
 
+class TestDiscordStreamingTTS:
+    @pytest.mark.asyncio
+    async def test_streams_native_pcm_into_bound_voice_mixer(self):
+        from gateway.platforms.base import AudioFormat
+
+        adapter = _make_adapter()
+        mixer = vm.VoiceMixer()
+        adapter._voice_text_channels[111] = 222
+        adapter._voice_mixers[111] = mixer
+        adapter._cancel_voice_timeout = MagicMock()
+        adapter._reset_voice_timeout = MagicMock()
+        adapter._lead_silence_bytes = MagicMock(return_value=b"")
+        audio_format = AudioFormat(sample_rate=48000, channels=2, sample_width=2)
+
+        assert adapter.supports_streaming_tts("222", audio_format) is True
+        handle = await adapter.begin_streaming_tts("222", audio_format)
+        assert handle is not None
+
+        await adapter.write_streaming_tts(
+            handle,
+            b"\x01\x00" * (vm.FRAME_SIZE // 2),
+        )
+        assert mixer.read() != vm.SILENCE_FRAME
+
+        finish_task = asyncio.create_task(adapter.finish_streaming_tts(handle))
+        mixer.read()
+        await finish_task
+        adapter._reset_voice_timeout.assert_called_once_with(111)
+
+    def test_rejects_non_native_pcm_format(self):
+        from gateway.platforms.base import AudioFormat
+
+        adapter = _make_adapter()
+        adapter._voice_text_channels[111] = 222
+        adapter._voice_mixers[111] = vm.VoiceMixer()
+
+        assert (
+            adapter.supports_streaming_tts(
+                "222",
+                AudioFormat(sample_rate=24000, channels=1, sample_width=2),
+            )
+            is False
+        )
+
+
 class TestLeadSilence:
     """Warm-up lead silence prepended to speech so the first word isn't clipped
     (issue #66827)."""
@@ -161,5 +241,3 @@ class TestPlayAckInVoice:
         adapter = _make_adapter({"ack_enabled": False})
         adapter._voice_mixers[111] = MagicMock()
         assert await adapter.play_ack_in_voice(111) is False
-
-

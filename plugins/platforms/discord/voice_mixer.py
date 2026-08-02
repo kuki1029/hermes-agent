@@ -153,6 +153,61 @@ class MixerChild:
         return samples
 
 
+class StreamingMixerChild:
+    """A speech child whose PCM buffer can grow while Discord drains it."""
+
+    def __init__(self, *, gain: float = 1.0, fade_in_ms: int = 40):
+        self.gain = float(gain)
+        self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
+        self._fade_done = 0
+        self._buffer = bytearray()
+        self._closed = False
+        self._finished = False
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def append(self, pcm: bytes) -> None:
+        if not self._closed and not self._finished:
+            self._buffer.extend(pcm)
+
+    def finish(self) -> None:
+        self._closed = True
+        if not self._buffer:
+            self._finished = True
+
+    def abort(self) -> None:
+        self._buffer.clear()
+        self._closed = True
+        self._finished = True
+
+    def read_frame(self) -> "Optional[np.ndarray]":
+        if self._finished:
+            return None
+        if len(self._buffer) < FRAME_SIZE and not self._closed:
+            return _require_numpy().zeros(FRAME_SIZE // SAMPLE_WIDTH, dtype="float32")
+        if not self._buffer:
+            self._finished = True
+            return None
+
+        chunk = bytes(self._buffer[:FRAME_SIZE])
+        del self._buffer[:FRAME_SIZE]
+        if len(chunk) < FRAME_SIZE:
+            chunk += b"\x00" * (FRAME_SIZE - len(chunk))
+        if self._closed and not self._buffer:
+            self._finished = True
+
+        samples = _require_numpy().frombuffer(chunk, dtype="int16").astype("float32")
+        gain = self.gain
+        if self.fade_frames and self._fade_done < self.fade_frames:
+            self._fade_done += 1
+            gain *= self._fade_done / self.fade_frames
+        if gain != 1.0:
+            samples *= gain
+        return samples
+
+
 class VoiceMixer(discord.AudioSource):
     """A continuous ``discord.AudioSource`` that mixes N child streams.
 
@@ -176,7 +231,7 @@ class VoiceMixer(discord.AudioSource):
     ):
         self._lock = threading.Lock()
         self._ambient: Optional[MixerChild] = None
-        self._speech: List[MixerChild] = []
+        self._speech: List[MixerChild | StreamingMixerChild] = []
         self._ambient_gain = float(ambient_gain)
         self._duck_gain = float(duck_gain)
         self._speech_gain = float(speech_gain)
@@ -229,6 +284,36 @@ class VoiceMixer(discord.AudioSource):
             self._duck_release_left = 0
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
+
+    def create_speech_stream(self, *, gain: Optional[float] = None) -> StreamingMixerChild:
+        """Create a queue-backed speech child without making it audible yet."""
+        return StreamingMixerChild(
+            gain=self._speech_gain if gain is None else float(gain),
+        )
+
+    def write_speech_stream(self, child: StreamingMixerChild, pcm: bytes) -> None:
+        """Append PCM and activate the stream on its first audible chunk."""
+        if not pcm:
+            return
+        with self._lock:
+            child.append(pcm)
+            if child not in self._speech and not child.finished:
+                self._speech.append(child)
+                self._speech_active = True
+                self._duck_release_left = 0
+                if self._ambient is not None:
+                    self._ambient.gain = self._duck_gain
+
+    def finish_speech_stream(self, child: StreamingMixerChild) -> None:
+        with self._lock:
+            child.finish()
+
+    def abort_speech_stream(self, child: StreamingMixerChild) -> None:
+        with self._lock:
+            child.abort()
+            self._speech = [current for current in self._speech if current is not child]
+            if not self._speech and self._speech_active:
+                self._begin_duck_release_locked()
 
     @property
     def speech_active(self) -> bool:

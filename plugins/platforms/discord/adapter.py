@@ -124,11 +124,13 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import MessageDeduplicator, ThreadParticipationTracker, convert_table_to_bullets
 from utils import atomic_json_write, env_float, env_int
 from gateway.platforms.base import (
+    AudioFormat,
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
     ProcessingOutcome,
     SendResult,
+    StreamingTTSHandle,
     cache_image_from_url,
     cache_image_from_bytes,
     cache_audio_from_url,
@@ -140,6 +142,7 @@ from gateway.platforms.base import (
     utf16_len,
     validate_inbound_media_size,
 )
+from plugins.platforms.discord.streaming_voice import DiscordStreamingTTSHandle
 from tools.url_safety import is_safe_url
 
 
@@ -3671,6 +3674,85 @@ class DiscordAdapter(BasePlatformAdapter):
                 success = await self.play_in_voice_channel(gid, audio_path)
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
+
+    def _streaming_voice_target(self, chat_id: str) -> Optional[Tuple[int, Any]]:
+        for guild_id, text_channel_id in self._voice_text_channels.items():
+            mixer = self._voice_mixers.get(guild_id)
+            if str(text_channel_id) == str(chat_id) and mixer is not None:
+                return guild_id, mixer
+        return None
+
+    def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
+        return (
+            self._streaming_voice_target(chat_id) is not None
+            and audio_format.sample_rate == 48000
+            and audio_format.channels == 2
+            and audio_format.sample_width == 2
+        )
+
+    async def begin_streaming_tts(
+        self,
+        chat_id: str,
+        audio_format: AudioFormat,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[StreamingTTSHandle]:
+        target = self._streaming_voice_target(chat_id)
+        if target is None or not self.supports_streaming_tts(chat_id, audio_format):
+            return None
+        guild_id, mixer = target
+        stream = mixer.create_speech_stream(
+            gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
+        )
+        self._cancel_voice_timeout(guild_id)
+        return DiscordStreamingTTSHandle(
+            chat_id=str(chat_id),
+            audio_format=audio_format,
+            guild_id=guild_id,
+            mixer=mixer,
+            stream=stream,
+        )
+
+    async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
+        if not isinstance(handle, DiscordStreamingTTSHandle):
+            raise TypeError("Discord streaming TTS requires a Discord handle")
+        if handle.aborted or handle.mixer is None or handle.stream is None:
+            return
+        lead = self._lead_silence_bytes() if not handle.audible else b""
+        handle.mixer.write_speech_stream(handle.stream, lead + chunk)
+
+    async def finish_streaming_tts(
+        self,
+        handle: StreamingTTSHandle,
+        *,
+        interrupted: bool = False,
+    ) -> None:
+        if not isinstance(handle, DiscordStreamingTTSHandle):
+            return
+        if interrupted:
+            await self.abort_streaming_tts(handle, error="interrupted")
+            return
+        if handle.mixer is None or handle.stream is None:
+            return
+        handle.mixer.finish_speech_stream(handle.stream)
+        started_at = time.monotonic()
+        while not handle.stream.finished:
+            if time.monotonic() - started_at > self._playback_timeout_seconds:
+                handle.mixer.abort_speech_stream(handle.stream)
+                raise TimeoutError("Discord streaming TTS playback timed out")
+            await asyncio.sleep(0.05)
+        self._reset_voice_timeout(handle.guild_id)
+
+    async def abort_streaming_tts(
+        self,
+        handle: StreamingTTSHandle,
+        error: Optional[str] = None,
+    ) -> None:
+        if not isinstance(handle, DiscordStreamingTTSHandle) or handle.aborted:
+            return
+        handle.aborted = True
+        if handle.mixer is not None and handle.stream is not None:
+            handle.mixer.abort_speech_stream(handle.stream)
+        self._reset_voice_timeout(handle.guild_id)
 
     async def send_voice(
         self,

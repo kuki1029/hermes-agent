@@ -22,7 +22,12 @@ the dispatcher, config gate (`tts.<name>.streaming`), and resolver come free.
 from __future__ import annotations
 
 import logging
+import asyncio
+import importlib.util
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from typing import Callable, Dict, Iterator, List, Optional
@@ -216,6 +221,52 @@ def resolve_streaming_provider(
 # ---------------------------------------------------------------------------
 # Providers
 # ---------------------------------------------------------------------------
+
+@register("edge")
+class EdgeStreamer(StreamingTTSProvider):
+    """Free Edge TTS, emitted as 48 kHz stereo PCM one sentence at a time."""
+
+    sample_rate = 48000
+    channels = 2
+
+    @staticmethod
+    def available() -> bool:
+        return importlib.util.find_spec("edge_tts") is not None and shutil.which("ffmpeg") is not None
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        from hermes_cli._subprocess_compat import windows_hide_flags
+        from tools.tts_tool import _generate_edge_tts
+
+        with tempfile.TemporaryDirectory(prefix="hermes_edge_stream_") as temp_dir:
+            audio_path = f"{temp_dir}/sentence.mp3"
+            asyncio.run(_generate_edge_tts(text, audio_path, self.tts_config))
+            result = subprocess.run(
+                [
+                    shutil.which("ffmpeg") or "ffmpeg",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    audio_path,
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    str(self.sample_rate),
+                    "-ac",
+                    str(self.channels),
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_hide_flags(),
+            )
+            if result.returncode != 0:
+                detail = result.stderr.decode("utf-8", errors="replace")[:200]
+                raise RuntimeError(f"Edge TTS PCM conversion failed: {detail}")
+            if len(result.stdout) > _STREAM_SENTENCE_BYTE_CAP:
+                raise RuntimeError("Edge TTS sentence exceeded the PCM size limit")
+            for offset in range(0, len(result.stdout), 64 * 1024):
+                yield result.stdout[offset : offset + 64 * 1024]
 
 @register("elevenlabs")
 class ElevenLabsStreamer(StreamingTTSProvider):
