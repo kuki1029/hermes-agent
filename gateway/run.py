@@ -4509,6 +4509,13 @@ class TurnRunner:
                 # Reload from disk — do not reuse the startup snapshot (#60955).
                 fallback_model=self._runner._refresh_fallback_model(),
             )
+            if turn_route["runtime"].get("api_mode") == "codex_app_server":
+                agent._codex_resume_thread_id = (
+                    self._runner.session_store.get_session_metadata(
+                        ctx.session_key,
+                        "codex_thread_id",
+                    )
+                )
             if _cache_lock and _cache is not None:
                 with _cache_lock:
                     # Record the session_id the snapshot was taken for
@@ -16136,7 +16143,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             session_key=session_key,
                             user_config=_hyg_data if isinstance(_hyg_data, dict) else None,
                         )
-                        if _hyg_runtime.get("api_key"):
+                        if _hyg_runtime.get("api_mode") == "codex_app_server":
+                            await self._compact_cached_codex_session(
+                                session_key,
+                                session_entry,
+                                approx_tokens=_approx_tokens,
+                            )
+                        elif _hyg_runtime.get("api_key"):
                             # Pass the FULL transcript (tool results included).
                             # Filtering to user/assistant-only starved the
                             # compressor: tool results are usually the bulk of
@@ -17259,6 +17272,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_entry.session_key,
                 last_prompt_tokens=agent_result.get("last_prompt_tokens", 0),
             )
+            codex_thread_id = agent_result.get("codex_thread_id")
+            if codex_thread_id:
+                self.session_store.set_session_metadata(
+                    session_entry.session_key,
+                    "codex_thread_id",
+                    codex_thread_id,
+                )
 
             # Re-baseline the cached agent's message_count snapshot now that
             # ALL of this turn's transcript writes are done — the agent's
@@ -22394,6 +22414,57 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             home_display,
         )
         return hashlib.sha256(repr(key_tuple).encode("utf-8")).hexdigest()
+
+    async def _compact_cached_codex_session(
+        self,
+        session_key: str,
+        session_entry: Any,
+        *,
+        approx_tokens: int,
+    ) -> bool:
+        cache = getattr(self, "_agent_cache", None)
+        lock = getattr(self, "_agent_cache_lock", None)
+        if cache is None:
+            return False
+        if lock:
+            with lock:
+                cached = cache.get(session_key)
+        else:
+            cached = cache.get(session_key)
+        agent = cached[0] if isinstance(cached, tuple) and cached else cached
+        codex_session = getattr(agent, "_codex_session", None)
+        if agent is None or agent is _AGENT_PENDING_SENTINEL or codex_session is None:
+            logger.info(
+                "Session hygiene: Codex thread for %s is not live; "
+                "deferring compaction to the resumed app-server thread",
+                session_key,
+            )
+            return False
+
+        result = await self._run_in_executor_with_context(
+            codex_session.compact_thread
+        )
+        if getattr(result, "error", None):
+            raise RuntimeError(result.error)
+
+        from agent.codex_runtime import (
+            _record_codex_app_server_compaction,
+            _record_codex_app_server_usage,
+        )
+
+        _record_codex_app_server_compaction(
+            agent,
+            result,
+            approx_tokens=approx_tokens,
+            force=True,
+        )
+        usage = _record_codex_app_server_usage(agent, result)
+        session_entry.last_prompt_tokens = usage.get("last_prompt_tokens", 0)
+        logger.info(
+            "Session hygiene: compacted Codex thread %s in place",
+            (getattr(result, "thread_id", None) or "")[:8],
+        )
+        return True
 
     def _evict_cached_agent(self, session_key: str) -> None:
         """Remove a cached agent for a session (called on /new, /model, etc).

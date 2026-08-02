@@ -80,6 +80,50 @@ class HygieneCaptureAdapter(BasePlatformAdapter):
         return {"id": chat_id}
 
 
+@pytest.mark.asyncio
+async def test_codex_hygiene_compacts_the_cached_native_thread():
+    from agent.transports.codex_app_server_session import TurnResult
+    from gateway.run import GatewayRunner
+
+    compact_result = TurnResult(thread_id="thread-native-1")
+    codex_session = SimpleNamespace(
+        compact_thread=MagicMock(return_value=compact_result)
+    )
+    compressor = SimpleNamespace(
+        compression_count=0,
+        awaiting_real_usage_after_compression=False,
+        update_from_response=MagicMock(),
+    )
+    agent = SimpleNamespace(
+        _codex_session=codex_session,
+        context_compressor=compressor,
+        session_api_calls=0,
+        _session_db=None,
+        session_id="session-native-1",
+    )
+    runner = object.__new__(GatewayRunner)
+    runner._agent_cache = {"discord:thread": (agent, "signature")}
+    runner._agent_cache_lock = threading.Lock()
+
+    async def run_in_executor(fn):
+        return fn()
+
+    runner._run_in_executor_with_context = run_in_executor
+    session_entry = SimpleNamespace(last_prompt_tokens=123)
+
+    compacted = await runner._compact_cached_codex_session(
+        "discord:thread",
+        session_entry,
+        approx_tokens=170_000,
+    )
+
+    assert compacted is True
+    codex_session.compact_thread.assert_called_once_with()
+    assert compressor.compression_count == 1
+    assert compressor.last_compression_rough_tokens == 170_000
+    assert session_entry.last_prompt_tokens == 0
+
+
 # ---------------------------------------------------------------------------
 # Detection threshold tests (model-aware, unified with compression config)
 # ---------------------------------------------------------------------------

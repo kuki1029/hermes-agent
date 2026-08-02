@@ -3998,6 +3998,17 @@ class AIAgent:
         except Exception:
             pass
 
+        self._close_codex_app_server_session()
+
+    def _close_codex_app_server_session(self) -> None:
+        try:
+            codex_session = getattr(self, "_codex_session", None)
+            if codex_session is not None:
+                codex_session.close()
+                self._codex_session = None
+        except Exception:
+            pass
+
     def close(self) -> None:
         """Release all resources held by this agent instance.
 
@@ -4073,6 +4084,8 @@ class AIAgent:
             self._close_cached_request_openai_client(reason="agent_close")
         except Exception:
             pass
+
+        self._close_codex_app_server_session()
 
         # 7. Free conversation history.  Mirrors _release_evicted_agent_soft's
         # soft-eviction clear — close() is the hard teardown for true session

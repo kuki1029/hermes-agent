@@ -278,6 +278,8 @@ class CodexAppServerSession:
         codex_bin: str = "codex",
         codex_home: Optional[str] = None,
         permission_profile: Optional[str] = None,
+        developer_instructions: Optional[str] = None,
+        resume_thread_id: Optional[str] = None,
         approval_callback: Optional[Callable[..., str]] = None,
         on_event: Optional[Callable[[dict], None]] = None,
         request_routing: Optional[_ServerRequestRouting] = None,
@@ -286,6 +288,8 @@ class CodexAppServerSession:
         self._cwd = cwd or os.getcwd()
         self._codex_bin = codex_bin
         self._codex_home = codex_home
+        self._developer_instructions = developer_instructions
+        self._resume_thread_id = resume_thread_id
         self._permission_profile = (
             permission_profile or _HERMES_TO_CODEX_PERMISSION_PROFILE.get(
                 os.environ.get("HERMES_TERMINAL_SECURITY_MODE", "auto"),
@@ -343,7 +347,32 @@ class CodexAppServerSession:
         # Users who want a write-capable profile configure it in their
         # ~/.codex/config.toml the same way they would for any codex usage.
         params: dict[str, Any] = {"cwd": self._cwd}
-        result = self._client.request("thread/start", params, timeout=15)
+        if self._developer_instructions:
+            params["developerInstructions"] = self._developer_instructions
+        result = None
+        if self._resume_thread_id:
+            resume_id = self._resume_thread_id
+            self._resume_thread_id = None
+            try:
+                result = self._client.request(
+                    "thread/resume",
+                    {"threadId": resume_id, **params},
+                    timeout=15,
+                )
+                logger.info(
+                    "codex app-server thread resumed: id=%s cwd=%s",
+                    resume_id[:8],
+                    self._cwd,
+                )
+            except (CodexAppServerError, TimeoutError) as exc:
+                logger.warning(
+                    "codex app-server could not resume thread %s; "
+                    "starting a new thread: %s",
+                    resume_id[:8],
+                    exc,
+                )
+        if result is None:
+            result = self._client.request("thread/start", params, timeout=15)
         # Cross-fill thread.id/sessionId — different codex versions have
         # serialized this under either key. Mirrors openclaw beta.8's
         # tolerance fix so future codex drops/renames don't KeyError us

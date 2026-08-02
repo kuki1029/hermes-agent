@@ -174,6 +174,66 @@ class TestLifecycle:
         assert params["cwd"] == "/tmp"
         assert "permissions" not in params  # see session.ensure_started() comment
 
+    def test_thread_start_passes_developer_instructions(self):
+        client = FakeClient()
+        s = make_session(
+            client,
+            developer_instructions="USER PROFILE: likes concise replies",
+        )
+        s.ensure_started()
+        _, params = next(
+            request
+            for request in client.requests
+            if request[0] == "thread/start"
+        )
+        assert (
+            params["developerInstructions"]
+            == "USER PROFILE: likes concise replies"
+        )
+
+    def test_resumes_existing_thread_with_context(self):
+        client = FakeClient()
+        client._request_handler = lambda method, params: (
+            {"thread": {"id": params["threadId"]}}
+            if method == "thread/resume"
+            else {}
+        )
+        s = make_session(
+            client,
+            resume_thread_id="thread-existing-001",
+            developer_instructions="keep the user profile",
+        )
+        assert s.ensure_started() == "thread-existing-001"
+        method, params = client.requests[0]
+        assert method == "thread/resume"
+        assert params == {
+            "threadId": "thread-existing-001",
+            "cwd": "/tmp",
+            "developerInstructions": "keep the user profile",
+        }
+        assert not any(method == "thread/start" for method, _ in client.requests)
+
+    def test_failed_resume_starts_new_thread(self):
+        client = FakeClient()
+
+        def request(method, params):
+            if method == "thread/resume":
+                raise session_mod.CodexAppServerError(
+                    code=-32603,
+                    message="thread not found",
+                )
+            if method == "thread/start":
+                return {"thread": {"id": "thread-new-001"}}
+            return {}
+
+        client._request_handler = request
+        s = make_session(client, resume_thread_id="thread-missing-001")
+        assert s.ensure_started() == "thread-new-001"
+        assert [method for method, _ in client.requests] == [
+            "thread/resume",
+            "thread/start",
+        ]
+
     def test_close_idempotent(self):
         client = FakeClient()
         s = make_session(client)
