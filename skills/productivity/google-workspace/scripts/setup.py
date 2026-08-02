@@ -46,13 +46,7 @@ PENDING_AUTH_PATH = HERMES_HOME / "google_oauth_pending.json"
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/gmail.modify",
-    "https://www.googleapis.com/auth/calendar",
-    "https://www.googleapis.com/auth/drive",
-    "https://www.googleapis.com/auth/contacts.readonly",
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/documents",
+    "https://www.googleapis.com/auth/calendar.readonly",
 ]
 
 # Exact pins: keep in sync with pyproject.toml [project.optional-dependencies].google
@@ -73,7 +67,7 @@ REQUIRED_PACKAGES = [
 # OAuth redirect for "out of band" manual code copy flow.
 # Google deprecated OOB, so we use a localhost redirect and tell the user to
 # copy the code from the browser's URL bar (or the page body).
-REDIRECT_URI = "http://localhost:1"
+REDIRECT_URI = "http://127.0.0.1:8765"
 
 
 def _normalize_authorized_user_payload(payload: dict) -> dict:
