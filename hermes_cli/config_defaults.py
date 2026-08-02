@@ -1922,6 +1922,21 @@ DEFAULT_CONFIG = {
         # The adapter also probes clip duration and extends this floor by a
         # padding window, so long TTS readbacks are not cut at exactly 120s.
         "voice_playback_timeout_seconds": 120,
+        # Low-latency, full-duplex Discord calls through OpenAI Realtime.
+        # Requires VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY. The normal
+        # buffered STT + Hermes + TTS path remains the automatic fallback.
+        "realtime_voice": {
+            "enabled": False,
+            "model": "gpt-realtime-2.1-mini",
+            "voice": "marin",
+            "eagerness": "auto",
+            "instructions": (
+                "You are Hermes, a concise and natural personal assistant in a "
+                "live voice call. Speak conversationally. Use the Hermes tool "
+                "whenever the request needs memory, connected services, current "
+                "information, research, calculations, coding, or an action."
+            ),
+        },
         # Voice-channel audio effects (the continuous mixer). OFF by default.
         # When enabled, the bot installs a software mixer on the outgoing voice
         # stream so a low ambient "thinking" bed, verbal acknowledgements, and

@@ -10684,6 +10684,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # transcription is forwarded without requiring /voice join.
                     if hasattr(adapter, "_voice_input_callback"):
                         adapter._voice_input_callback = self._handle_voice_channel_input
+                    if hasattr(adapter, "_realtime_voice_tool_callback"):
+                        adapter._realtime_voice_tool_callback = (
+                            self._handle_realtime_voice_tool
+                        )
                     connected_count += 1
                     self._update_platform_runtime_status(
                         platform.value,
@@ -11776,6 +11780,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         # Wire voice input callback on reconnect as well (#60623).
                         if hasattr(adapter, "_voice_input_callback"):
                             adapter._voice_input_callback = self._handle_voice_channel_input
+                        if hasattr(adapter, "_realtime_voice_tool_callback"):
+                            adapter._realtime_voice_tool_callback = (
+                                self._handle_realtime_voice_tool
+                            )
                         self.delivery_router.adapters = self.adapters
                         del self._failed_platforms[platform]
                         self._update_platform_runtime_status(
@@ -18095,6 +18103,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # after connection is not lost.
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = self._handle_voice_channel_input
+        if hasattr(adapter, "_realtime_voice_tool_callback"):
+            adapter._realtime_voice_tool_callback = self._handle_realtime_voice_tool
         if hasattr(adapter, "_on_voice_disconnect"):
             adapter._on_voice_disconnect = self._handle_voice_timeout_cleanup
         # Let the adapter's inactivity timer see the live voice-reply mode so it
@@ -18124,9 +18134,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._voice_mode[self._voice_key(event.source.platform, event.source.chat_id)] = "all"
             self._save_voice_modes()
             self._set_adapter_auto_tts_enabled(adapter, event.source.chat_id, enabled=True)
+            realtime_active = bool(
+                getattr(adapter, "realtime_voice_active", lambda _guild_id: False)(
+                    guild_id
+                )
+            )
+            voice_description = (
+                "GPT Realtime voice is active with live turn detection and interruption."
+                if realtime_active
+                else "I'll speak my replies and listen to you."
+            )
             return (
                 f"Joined voice channel **{voice_channel.name}**.\n"
-                f"I'll speak my replies and listen to you. Use /voice leave to disconnect."
+                f"{voice_description} Use /voice leave to disconnect."
             )
         # Join failed — clear callback
         adapter._voice_input_callback = None
@@ -18285,6 +18305,57 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         await adapter.handle_message(event)
 
+    async def _handle_realtime_voice_tool(
+        self, guild_id: int, user_id: int, request: str
+    ) -> str:
+        """Run a Realtime function call through the normal Hermes session."""
+        adapter = self.adapters.get(Platform.DISCORD)
+        if not adapter:
+            return "Hermes is unavailable."
+        text_ch_id = adapter._voice_text_channels.get(guild_id)
+        if not text_ch_id:
+            return "This voice call is not linked to a text conversation."
+
+        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
+        if source_data:
+            source = SessionSource.from_dict(source_data)
+            source.user_id = str(user_id)
+            source.user_name = str(user_id)
+        else:
+            source = SessionSource(
+                platform=Platform.DISCORD,
+                chat_id=str(text_ch_id),
+                user_id=str(user_id),
+                user_name=str(user_id),
+                chat_type="channel",
+            )
+        if not self._is_user_authorized(source):
+            return "That Discord user is not authorized to use Hermes."
+
+        from types import SimpleNamespace
+
+        channel_prompt: Optional[str] = None
+        resolver = getattr(adapter, "_resolve_channel_prompt", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(str(text_ch_id))
+                channel_prompt = resolved if isinstance(resolved, str) else None
+            except Exception:
+                pass
+        event = MessageEvent(
+            source=source,
+            text=request,
+            message_type=MessageType.TEXT,
+            raw_message=SimpleNamespace(
+                guild_id=guild_id,
+                guild=None,
+                realtime_voice_tool=True,
+            ),
+            channel_prompt=channel_prompt,
+        )
+        response = await self._handle_message(event)
+        return response or "Done."
+
     def _should_send_voice_reply(
         self,
         event: MessageEvent,
@@ -18304,6 +18375,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
           runner must handle it.
         """
         if not response or response.startswith("Error:"):
+            return False
+        if getattr(event.raw_message, "realtime_voice_tool", False):
             return False
 
         chat_id = event.source.chat_id

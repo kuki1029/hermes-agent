@@ -749,6 +749,31 @@ For the full setup and operational guide, see:
 - [Voice Mode](/user-guide/features/voice-mode)
 - [Use Voice Mode with Hermes](/guides/use-voice-mode-with-hermes)
 
+### Realtime Voice Calls
+
+OpenAI Realtime provides full-duplex voice-channel conversations: audio is
+streamed in both directions, semantic VAD decides when a turn ends, and speaking
+over Hermes interrupts its current reply. Casual conversation stays on the
+low-latency Realtime path. Requests involving memory, connected services,
+research, coding, calculations, current information, or actions are delegated
+to the normal Hermes agent and its result is spoken in the same call.
+
+Add an OpenAI API key as `VOICE_TOOLS_OPENAI_KEY` (preferred) or
+`OPENAI_API_KEY`, then enable the bridge in `~/.hermes/config.yaml`:
+
+```yaml
+discord:
+  realtime_voice:
+    enabled: true
+    model: gpt-realtime-2.1-mini
+    voice: marin
+    eagerness: auto  # auto, low, medium, or high
+```
+
+The API key remains in `~/.hermes/.env`; do not put it in `config.yaml`. If the
+key is absent or the Realtime connection fails, Hermes automatically falls back
+to its buffered STT + agent + TTS voice mode.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.
@@ -921,5 +946,4 @@ Leave `everyone` and `roles` at `false` unless you know exactly why you need the
 :::
 
 For more information on securing your Hermes Agent deployment, see the [Security Guide](../security.md).
-
 

@@ -503,10 +503,16 @@ class VoiceReceiver:
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
 
-    def __init__(self, voice_client, allowed_user_ids: set = None):
+    def __init__(
+        self,
+        voice_client,
+        allowed_user_ids: set = None,
+        pcm_callback: Optional[Callable[[int, bytes], bool]] = None,
+    ):
         self._vc = voice_client
         self._allowed_user_ids = allowed_user_ids or set()
         self._running = False
+        self._pcm_callback = pcm_callback
 
         # Decryption
         self._secret_key: Optional[bytes] = None
@@ -565,6 +571,11 @@ class VoiceReceiver:
 
     def resume(self):
         self._paused = False
+
+    def set_pcm_callback(
+        self, callback: Optional[Callable[[int, bytes], bool]]
+    ) -> None:
+        self._pcm_callback = callback
 
     # ------------------------------------------------------------------
     # SSRC -> user_id mapping via SPEAKING opcode hook
@@ -738,6 +749,15 @@ class VoiceReceiver:
             if ssrc not in self._decoders:
                 self._decoders[ssrc] = discord.opus.Decoder()
             pcm = self._decoders[ssrc].decode(decrypted)
+            with self._lock:
+                user_id = self._ssrc_to_user.get(ssrc, 0)
+            if not user_id:
+                user_id = self._infer_user_for_ssrc(ssrc)
+            callback = self._pcm_callback
+            if user_id and callback and callback(user_id, pcm):
+                with self._lock:
+                    self._last_packet_time[ssrc] = time.monotonic()
+                return
             with self._lock:
                 self._buffers[ssrc].extend(pcm)
                 self._last_packet_time[ssrc] = time.monotonic()
@@ -1005,6 +1025,7 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_receivers: Dict[int, VoiceReceiver] = {}  # guild_id -> VoiceReceiver
         self._voice_listen_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
+        self._realtime_voice_tool_callback: Optional[Callable] = None
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
         # Resolves the current voice-reply mode ("off"|"voice_only"|"all") for a
         # linked text-channel id; set by run.py. Lets the inactivity timer leave
@@ -1015,8 +1036,11 @@ class DiscordAdapter(BasePlatformAdapter):
         # Installed once per guild on join; lets acks / TTS / the "thinking"
         # loop overlap in one outgoing stream instead of stop-and-swap.
         self._voice_mixers: Dict[int, Any] = {}  # guild_id -> VoiceMixer
+        self._realtime_voice_sessions: Dict[int, Any] = {}
+        self._realtime_voice_streams: Dict[int, Any] = {}
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: Dict[str, Any] = self._load_voice_fx_config()
+        self._realtime_voice_cfg: Dict[str, Any] = self._load_realtime_voice_config()
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -3918,6 +3942,141 @@ class DiscordAdapter(BasePlatformAdapter):
             logger.debug("Could not load discord.voice_fx config: %s", e)
         return defaults
 
+    def _load_realtime_voice_config(self) -> Dict[str, Any]:
+        defaults: Dict[str, Any] = {
+            "enabled": False,
+            "model": "gpt-realtime-2.1-mini",
+            "voice": "marin",
+            "eagerness": "auto",
+            "instructions": (
+                "You are Hermes, a concise and natural personal assistant in a "
+                "live voice call. Speak conversationally. Use the Hermes tool "
+                "whenever the request needs memory, connected services, current "
+                "information, research, calculations, coding, or an action."
+            ),
+        }
+        try:
+            from hermes_cli.config import read_raw_config
+
+            cfg = read_raw_config() or {}
+            realtime = ((cfg.get("discord") or {}).get("realtime_voice") or {})
+            if isinstance(realtime, dict):
+                for key, value in realtime.items():
+                    if key in defaults and value is not None:
+                        defaults[key] = value
+        except Exception as exc:
+            logger.debug("Could not load discord.realtime_voice config: %s", exc)
+        if defaults["eagerness"] not in {"auto", "low", "medium", "high"}:
+            defaults["eagerness"] = "auto"
+        return defaults
+
+    def realtime_voice_active(self, guild_id: int) -> bool:
+        session = getattr(self, "_realtime_voice_sessions", {}).get(guild_id)
+        return bool(session and session.active)
+
+    async def _start_realtime_voice(self, guild_id: int) -> bool:
+        cfg = getattr(self, "_realtime_voice_cfg", {})
+        if not cfg.get("enabled"):
+            return False
+
+        from plugins.platforms.discord.realtime_voice import (
+            DiscordRealtimeVoiceSession,
+        )
+        from tools.tool_backend_helpers import resolve_openai_audio_api_key
+
+        api_key = resolve_openai_audio_api_key()
+        if not api_key:
+            logger.warning(
+                "Discord Realtime voice is enabled but no OpenAI API key is configured"
+            )
+            return False
+
+        loop = asyncio.get_running_loop()
+
+        def on_audio(pcm: bytes) -> None:
+            mixer = self._voice_mixers.get(guild_id)
+            if mixer is None:
+                return
+            stream = self._realtime_voice_streams.get(guild_id)
+            if stream is None or stream.finished:
+                stream = mixer.create_speech_stream(
+                    gain=float(self._voice_fx_cfg.get("speech_gain", 1.0))
+                )
+                self._realtime_voice_streams[guild_id] = stream
+            mixer.write_speech_stream(stream, pcm)
+
+        def on_response_done() -> None:
+            mixer = self._voice_mixers.get(guild_id)
+            stream = self._realtime_voice_streams.pop(guild_id, None)
+            if mixer is not None and stream is not None:
+                mixer.finish_speech_stream(stream)
+
+        def on_interrupt() -> None:
+            mixer = self._voice_mixers.get(guild_id)
+            stream = self._realtime_voice_streams.pop(guild_id, None)
+            if mixer is not None and stream is not None:
+                mixer.abort_speech_stream(stream)
+
+        def on_tool(user_id: int, request: str) -> str:
+            callback = self._realtime_voice_tool_callback
+            if callback is None:
+                return "Hermes is not connected."
+            future = asyncio.run_coroutine_threadsafe(
+                callback(guild_id, user_id, request), loop
+            )
+            return str(future.result(timeout=300))
+
+        def on_error(message: str) -> None:
+            asyncio.run_coroutine_threadsafe(
+                self._fallback_from_realtime_voice(guild_id, message), loop
+            )
+
+        session = DiscordRealtimeVoiceSession(
+            api_key=api_key,
+            model=str(cfg["model"]),
+            voice=str(cfg["voice"]),
+            instructions=str(cfg["instructions"]),
+            eagerness=str(cfg["eagerness"]),
+            on_audio=on_audio,
+            on_response_done=on_response_done,
+            on_interrupt=on_interrupt,
+            on_tool=on_tool,
+            on_error=on_error,
+        )
+        try:
+            await asyncio.to_thread(session.start)
+        except Exception as exc:
+            session.close()
+            logger.warning("Discord Realtime voice failed to connect: %s", exc)
+            return False
+        self._realtime_voice_sessions[guild_id] = session
+        logger.info("Discord Realtime voice connected (guild=%d)", guild_id)
+        return True
+
+    async def _fallback_from_realtime_voice(
+        self, guild_id: int, message: str
+    ) -> None:
+        session = self._realtime_voice_sessions.pop(guild_id, None)
+        if session is not None:
+            await asyncio.to_thread(session.close)
+        mixer = self._voice_mixers.get(guild_id)
+        stream = self._realtime_voice_streams.pop(guild_id, None)
+        if mixer is not None and stream is not None:
+            mixer.abort_speech_stream(stream)
+        receiver = self._voice_receivers.get(guild_id)
+        if receiver is not None:
+            receiver.set_pcm_callback(None)
+            task = self._voice_listen_tasks.get(guild_id)
+            if task is None or task.done():
+                self._voice_listen_tasks[guild_id] = asyncio.ensure_future(
+                    self._voice_listen_loop(guild_id)
+                )
+        logger.warning(
+            "Falling back to buffered Discord voice (guild=%d): %s",
+            guild_id,
+            message,
+        )
+
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
         """Read a non-secret integer from the top-level ``discord`` config."""
         try:
@@ -4037,7 +4196,9 @@ class DiscordAdapter(BasePlatformAdapter):
             duck_gain=float(self._voice_fx_cfg.get("duck_gain", 0.06)),
             speech_gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
         )
-        ambient = await asyncio.to_thread(self._get_ambient_pcm)
+        ambient = None
+        if self._voice_fx_cfg.get("enabled"):
+            ambient = await asyncio.to_thread(self._get_ambient_pcm)
         if ambient:
             mixer.set_ambient(ambient)
 
@@ -4169,36 +4330,82 @@ class DiscordAdapter(BasePlatformAdapter):
             if source is not None:
                 self._voice_sources[guild_id] = source
 
-            # Start voice receiver (Phase 2: listen to users)
-            try:
-                receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
-                receiver.start()
-                self._voice_receivers[guild_id] = receiver
-                self._voice_listen_tasks[guild_id] = asyncio.ensure_future(
-                    self._voice_listen_loop(guild_id)
-                )
-            except Exception as e:
-                logger.warning("Voice receiver failed to start: %s", e)
-
-            # Phase 3: install the continuous mixer (ambient bed + ducked
-            # speech).  Best-effort — if it fails we fall back to the legacy
-            # one-shot FFmpegPCMAudio playback path in play_in_voice_channel.
-            if getattr(self, "_voice_fx_cfg", {}).get("enabled"):
+            realtime_enabled = bool(
+                getattr(self, "_realtime_voice_cfg", {}).get("enabled")
+            )
+            mixer_enabled = bool(
+                getattr(self, "_voice_fx_cfg", {}).get("enabled")
+            ) or realtime_enabled
+            if mixer_enabled:
                 try:
                     await self._install_voice_mixer(guild_id, vc)
                 except Exception as e:
                     logger.warning("Voice mixer failed to start: %s", e)
+
+            realtime_active = False
+            if guild_id in self._voice_mixers:
+                realtime_active = await self._start_realtime_voice(guild_id)
+
+            # Start voice receiver (Phase 2: listen to users)
+            try:
+                session = getattr(self, "_realtime_voice_sessions", {}).get(guild_id)
+                pcm_callback = None
+                if realtime_active:
+                    event_loop = asyncio.get_running_loop()
+
+                    def push_realtime_pcm(user_id: int, pcm: bytes) -> bool:
+                        guild = (
+                            self._client.get_guild(guild_id)
+                            if self._client is not None
+                            else None
+                        )
+                        if not self._is_allowed_user(
+                            str(user_id), guild=guild, is_dm=False
+                        ):
+                            return True
+                        event_loop.call_soon_threadsafe(
+                            self._reset_voice_timeout, guild_id
+                        )
+                        return session.push_discord_pcm(user_id, pcm)
+
+                    pcm_callback = push_realtime_pcm
+                receiver = VoiceReceiver(
+                    vc,
+                    allowed_user_ids=self._allowed_user_ids,
+                    pcm_callback=pcm_callback,
+                )
+                receiver.start()
+                self._voice_receivers[guild_id] = receiver
+                if not realtime_active:
+                    self._voice_listen_tasks[guild_id] = asyncio.ensure_future(
+                        self._voice_listen_loop(guild_id)
+                    )
+            except Exception as e:
+                logger.warning("Voice receiver failed to start: %s", e)
 
             return True
 
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
+            realtime_session = getattr(
+                self, "_realtime_voice_sessions", {}
+            ).pop(guild_id, None)
+            if realtime_session is not None:
+                await asyncio.to_thread(realtime_session.close)
+            mixer = getattr(self, "_voice_mixers", {}).get(guild_id)
+            stream = getattr(self, "_realtime_voice_streams", {}).pop(
+                guild_id, None
+            )
+            if mixer is not None and stream is not None:
+                mixer.abort_speech_stream(stream)
+
             # Stop voice receiver first
             receiver = self._voice_receivers.pop(guild_id, None)
             pending_inputs = []
             if receiver:
-                pending_inputs = receiver.flush_pending()
+                if realtime_session is None:
+                    pending_inputs = receiver.flush_pending()
                 receiver.stop()
             listen_task = self._voice_listen_tasks.pop(guild_id, None)
             if listen_task:
