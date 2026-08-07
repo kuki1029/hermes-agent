@@ -61,6 +61,7 @@ from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.i18n import t
 from hermes_cli.config import cfg_get
 from hermes_cli.fallback_config import get_fallback_chain
+from gateway.platforms.helpers import MessageDeduplicator
 
 # --- Agent cache tuning ---------------------------------------------------
 # Bounds the per-session AIAgent cache to prevent unbounded growth in
@@ -5568,6 +5569,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             logger.debug("could not set multiplex-active flag", exc_info=True)
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
+        self._inbound_message_dedup = MessageDeduplicator(ttl_seconds=300)
         # Multi-profile multiplexing: adapters for NON-default profiles live
         # here, keyed by profile name then Platform. self.adapters stays the
         # default/active profile's map so the ~93 existing self.adapters[...]
@@ -13621,6 +13623,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return await self._handle_goal_command(event)
         return "Agent is running — use /goal status / pause / clear / wait mid-run, or /stop before setting a new goal."
 
+    def _is_duplicate_inbound_message(self, event: MessageEvent) -> bool:
+        message_id = str(getattr(event, "message_id", "") or "").strip()
+        if not message_id or getattr(event, "internal", False):
+            return False
+        dedup = getattr(self, "_inbound_message_dedup", None)
+        if dedup is None:
+            dedup = MessageDeduplicator(ttl_seconds=300)
+            self._inbound_message_dedup = dedup
+        source = event.source
+        platform = getattr(source, "platform", None)
+        platform_key = getattr(platform, "value", str(platform or ""))
+        profile = str(getattr(source, "profile", "") or "default")
+        dedup_key = f"{platform_key}:{profile}:{message_id}"
+        if not dedup.is_duplicate(dedup_key):
+            return False
+        logger.warning(
+            "Suppressing duplicate inbound message: platform=%s "
+            "profile=%s message_id=%s",
+            platform_key,
+            profile,
+            message_id,
+        )
+        return True
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -13682,6 +13708,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             and not getattr(event, "_hermes_startup_restore_replay", False)
         ):
             self._queue_startup_restore_event(event)
+            return None
+
+        if self._is_duplicate_inbound_message(event):
             return None
 
         # scale-to-zero (Phase 0, 0.B/F13): stamp the gateway-scoped last-inbound
