@@ -2,7 +2,7 @@
 
 import base64
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -130,6 +130,53 @@ def test_late_audio_is_dropped_after_interruption_until_next_response():
     assert on_audio.call_count == 2
 
 
+def test_cancelled_response_audio_stays_dropped_after_next_response_starts():
+    on_audio = MagicMock()
+    on_response_done = MagicMock()
+    session = _session(
+        on_audio=on_audio,
+        on_response_done=on_response_done,
+    )
+    session._ws = MagicMock()
+    encoded = base64.b64encode(np.arange(480, dtype=np.int16).tobytes()).decode(
+        "ascii"
+    )
+
+    session._handle_event(
+        {"type": "response.created", "response": {"id": "response-1"}}
+    )
+    session._handle_event({"type": "input_audio_buffer.speech_started"})
+    session._handle_event(
+        {"type": "response.created", "response": {"id": "response-2"}}
+    )
+    session._handle_event(
+        {
+            "type": "response.output_audio.delta",
+            "response_id": "response-1",
+            "delta": encoded,
+        }
+    )
+    session._handle_event(
+        {
+            "type": "response.done",
+            "response": {"id": "response-1", "status": "cancelled"},
+        }
+    )
+
+    on_audio.assert_not_called()
+    on_response_done.assert_not_called()
+    assert session._active_response_id == "response-2"
+
+    session._handle_event(
+        {
+            "type": "response.output_audio.delta",
+            "response_id": "response-2",
+            "delta": encoded,
+        }
+    )
+    assert on_audio.call_count == 1
+
+
 def test_cancel_race_error_does_not_close_realtime_session():
     session = _session()
     session._ws = MagicMock()
@@ -184,6 +231,35 @@ def test_hermes_tool_result_is_returned_to_realtime():
                 "output_modalities": ["audio"],
             },
         },
+    ]
+
+
+def test_duplicate_hermes_tool_request_is_resolved_without_second_response():
+    session = _session()
+    websocket = MagicMock()
+    session._ws = websocket
+    item = {
+        "type": "function_call",
+        "name": "hermes",
+        "call_id": "call-1",
+        "arguments": json.dumps({"request": "Check my Gmail"}),
+    }
+
+    with patch("plugins.platforms.discord.realtime_voice.threading.Thread") as thread:
+        session._maybe_run_tool(item)
+        session._maybe_run_tool({**item, "call_id": "call-2"})
+
+    thread.assert_called_once()
+    payloads = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
+    assert payloads == [
+        {
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",
+                "call_id": "call-2",
+                "output": "Duplicate request already handled.",
+            },
+        }
     ]
 
 

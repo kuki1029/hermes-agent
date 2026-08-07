@@ -7,6 +7,7 @@ import json
 import logging
 import queue
 import threading
+import time
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,8 @@ class DiscordRealtimeVoiceSession:
         self._tool_calls: set[str] = set()
         self._active_response_id = ""
         self._drop_response_audio = False
+        self._interrupted_response_ids: set[str] = set()
+        self._recent_tool_requests: dict[tuple[int, str], float] = {}
 
     @property
     def active(self) -> bool:
@@ -244,10 +247,25 @@ class DiscordRealtimeVoiceSession:
         if event_type == "response.created":
             response = event.get("response") or {}
             self._active_response_id = str(response.get("id") or "")
-            self._drop_response_audio = False
+            self._drop_response_audio = (
+                self._active_response_id in self._interrupted_response_ids
+            )
+            logger.info(
+                "Discord Realtime response started: %s",
+                self._active_response_id or "unknown",
+            )
             return
         if event_type in {"response.output_audio.delta", "response.audio.delta"}:
-            if self._drop_response_audio:
+            response_id = str(event.get("response_id") or "")
+            if (
+                self._drop_response_audio
+                or response_id in self._interrupted_response_ids
+                or (
+                    response_id
+                    and self._active_response_id
+                    and response_id != self._active_response_id
+                )
+            ):
                 return
             encoded = event.get("delta") or ""
             if encoded:
@@ -257,18 +275,38 @@ class DiscordRealtimeVoiceSession:
             return
         if event_type == "input_audio_buffer.speech_started":
             self._drop_response_audio = True
+            interrupted_response_id = self._active_response_id
+            if interrupted_response_id:
+                self._interrupted_response_ids.add(interrupted_response_id)
+            logger.warning(
+                "Discord Realtime speech started; interrupting response: %s",
+                interrupted_response_id or "none",
+            )
             self._on_interrupt()
-            if self._active_response_id:
+            if interrupted_response_id:
                 self._send_json(
                     {
                         "type": "response.cancel",
-                        "response_id": self._active_response_id,
+                        "response_id": interrupted_response_id,
                     }
                 )
             return
         if event_type in {"response.done", "response.completed", "response.cancelled"}:
-            self._active_response_id = ""
-            self._on_response_done()
+            response = event.get("response") or {}
+            response_id = str(response.get("id") or event.get("response_id") or "")
+            response_status = str(response.get("status") or "unknown")
+            logger.info(
+                "Discord Realtime response finished: id=%s status=%s active=%s",
+                response_id or "unknown",
+                response_status,
+                self._active_response_id or "none",
+            )
+            if not response_id or response_id == self._active_response_id:
+                self._active_response_id = ""
+                self._drop_response_audio = False
+                self._on_response_done()
+            if response_id:
+                self._interrupted_response_ids.discard(response_id)
             return
         if event_type == "response.output_item.done":
             self._maybe_run_tool(event.get("item") or {})
@@ -290,12 +328,45 @@ class DiscordRealtimeVoiceSession:
         except (TypeError, ValueError):
             arguments = {}
         request = str(arguments.get("request") or "").strip()
+        if request and self._is_duplicate_tool_request(self._last_user_id, request):
+            logger.warning(
+                "Suppressing duplicate Discord Realtime tool request: user=%s",
+                self._last_user_id,
+            )
+            self._send_json(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": "Duplicate request already handled.",
+                    },
+                }
+            )
+            return
         threading.Thread(
             target=self._run_tool,
             args=(call_id, self._last_user_id, request),
             daemon=True,
             name=f"discord-realtime-tool-{call_id[:8]}",
         ).start()
+
+    def _is_duplicate_tool_request(self, user_id: int, request: str) -> bool:
+        normalized = " ".join(request.lower().split())
+        if not normalized:
+            return False
+        now = time.monotonic()
+        cutoff = now - 30.0
+        self._recent_tool_requests = {
+            key: seen_at
+            for key, seen_at in self._recent_tool_requests.items()
+            if seen_at >= cutoff
+        }
+        key = (user_id, normalized)
+        if key in self._recent_tool_requests:
+            return True
+        self._recent_tool_requests[key] = now
+        return False
 
     def _run_tool(self, call_id: str, user_id: int, request: str) -> None:
         try:
@@ -351,8 +422,6 @@ class DiscordRealtimeVoiceSession:
         return str(error)
 
     def _is_cancel_race_error(self, event: dict[str, Any]) -> bool:
-        if not self._drop_response_audio:
-            return False
         message = self._error_text(event).lower()
         return "cancel" in message and any(
             phrase in message
